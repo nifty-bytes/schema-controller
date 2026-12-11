@@ -1,6 +1,8 @@
 apiVersion: v2
 name: schema-controller
-description: Plans and applies each app's declarative database schema (pgschema) when CI deploys it.
+description: >-
+  Plans and applies each app's declarative database schema (pgschema) when CI
+  deploys it.
 type: application
 version: 0.1.0
 appVersion: 0.1.0
