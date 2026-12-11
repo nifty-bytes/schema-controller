@@ -1,0 +1,29 @@
+# TokenReview lets admins authenticate with a Kubernetes service account token.
+# The controller has no Secret access of its own: each app namespace grants it
+# `get` on that app's owner Secret (see the README and main-cluster's
+# timescaledb-cluster chart).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "sc.fullname" . }}-tokenreview
+  labels:
+    {{- include "sc.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "sc.fullname" . }}-tokenreview
+  labels:
+    {{- include "sc.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "sc.fullname" . }}-tokenreview
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "sc.fullname" . }}
+    namespace: {{ .Release.Namespace }}

@@ -1,0 +1,86 @@
+name: ci
+
+# Runs on pull requests, and is called by the release workflow on master and on
+# tags so that nothing is released before these checks pass.
+on:
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: test -z "$(gofmt -l .)"
+      - run: go vet ./...
+      - run: go test -race ./...
+      - uses: azure/setup-helm@v5
+      - run: helm lint charts/schema-controller --set planDatabase.host=x --set planDatabase.existingSecret=x
+
+  # The image builds pgschema from source; check that it still does.
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t schema-controller:ci .
+      - run: docker run --rm --entrypoint /usr/local/bin/pgschema schema-controller:ci --version
+
+  # Plans and applies real schemas: pgschema built at the Dockerfile's pinned
+  # tag, an app server and a separate plan server, both TimescaleDB.
+  integration:
+    runs-on: ubuntu-latest
+    services:
+      app:
+        image: timescale/timescaledb:2.32.2-pg18
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5433:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s
+          --health-timeout 5s --health-retries 30
+      plan:
+        image: timescale/timescaledb:2.32.2-pg18
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5434:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s
+          --health-timeout 5s --health-retries 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Build pgschema
+        run: |
+          v=$(sed -n 's/^ARG PGSCHEMA_VERSION=//p' Dockerfile)
+          git clone --depth 1 --branch "$v" https://github.com/pgplex/pgschema "$RUNNER_TEMP/pgschema"
+          (cd "$RUNNER_TEMP/pgschema" && GOTOOLCHAIN=auto CGO_ENABLED=0 go build -o "$RUNNER_TEMP/bin/pgschema" .)
+      - name: Integration test
+        env:
+          SCHEMA_IT_HOST: 127.0.0.1
+          SCHEMA_IT_PORT: "5433"
+          SCHEMA_IT_PLAN_PORT: "5434"
+        run: PGSCHEMA_BIN="$RUNNER_TEMP/bin/pgschema" go test -count=1 -run Integration -v ./internal/services
+
+  # With squash merges the PR title becomes the commit on master, which
+  # release-please reads, so it must be a conventional commit.
+  pr-title:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check conventional commit title
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          re='^(feat|fix|perf|refactor|docs|test|build|ci|chore|revert|style)(\([a-z0-9._/-]+\))?!?: .+'
+          if [[ ! "$TITLE" =~ $re ]]; then
+            echo "::error::PR title must be a conventional commit, e.g. 'feat: add history endpoint' or 'fix(s3): retry on 503'. Got: $TITLE"
+            exit 1
+          fi
