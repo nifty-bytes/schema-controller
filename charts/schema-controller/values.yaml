@@ -1,0 +1,84 @@
+image:
+  repository: ghcr.io/nifty-bytes/schema-controller
+  # Defaults to the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+# Applies are serialised per app in memory, so keep a single replica.
+replicaCount: 1
+
+service:
+  type: ClusterIP
+  port: 8080
+
+s3:
+  endpoint: http://rustfs.rustfs.svc.cluster.local:9000
+  region: us-east-1
+  # Versioned bucket: apps/<app>.json (state) and history/<app>/... (bundle, plan, result).
+  bucket: app-schemas
+  prefix: ""
+  # Existing Secret with the S3 access key (create it with SOPS in the cluster repo).
+  existingSecret: schema-controller-s3
+  accessKeyIdKey: accessKeyId
+  secretAccessKeyKey: secretAccessKey
+
+# app-versions-controller is asked which repository owns an app. Empty turns the check off.
+appVersionsUrl: http://app-versions-controller.app-versions-controller.svc.cluster.local:8080
+
+# The shared scratch server pgschema plans in. Must be a separate PostgreSQL
+# server from every app database, with the same TimescaleDB version: the
+# controller creates a role named after each app's owner (`app`) there.
+planDatabase:
+  host: ""
+  port: 5432
+  database: pgschema_plan
+  sslMode: prefer
+  # Secret with `username` and `password` of a superuser (CNPG's <cluster>-superuser).
+  existingSecret: ""
+
+database:
+  # sslmode for app databases.
+  sslMode: prefer
+  # Default when a blueprint sets no database.lockTimeout.
+  lockTimeout: 30s
+
+# Upper bound for one plan or apply. Also how long shutdown waits for one to finish.
+applyTimeout: 10m
+# Longer than applyTimeout, so shutdown never cuts an apply short.
+terminationGracePeriodSeconds: 660
+
+auth:
+  # GitHub Actions OIDC audience CI must request.
+  audience: schema-controller
+  # GitHub owners allowed to deploy (required).
+  allowedOwners:
+    - nifty-bytes
+  # Optional ref patterns, e.g. refs/heads/master. Empty allows any ref.
+  allowedRefs: []
+  # Repositories whose CI tokens may lock, unlock and change any app.
+  adminRepositories: []
+  # Service accounts (system:serviceaccount:<ns>:<name>) with admin rights.
+  adminServiceAccounts: []
+
+logLevel: info
+
+# OpenTelemetry traces and metrics over OTLP/HTTP (e.g. SigNoz).
+otel:
+  enabled: false
+  endpoint: http://signoz-otel-collector.signoz.svc.cluster.local:4318
+  serviceName: schema-controller
+
+extraEnv: []
+
+resources:
+  requests:
+    cpu: 20m
+    memory: 64Mi
+  limits:
+    memory: 512Mi
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

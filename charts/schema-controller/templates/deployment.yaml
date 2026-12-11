@@ -1,0 +1,139 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "sc.fullname" . }}
+  labels:
+    {{- include "sc.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "sc.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "sc.selectorLabels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "sc.fullname" . }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      # A running apply is allowed to finish on shutdown.
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: controller
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            - name: LISTEN_ADDR
+              value: ":{{ .Values.service.port }}"
+            - name: LOG_LEVEL
+              value: {{ .Values.logLevel | quote }}
+            - name: S3_ENDPOINT
+              value: {{ .Values.s3.endpoint | quote }}
+            - name: S3_REGION
+              value: {{ .Values.s3.region | quote }}
+            - name: S3_BUCKET
+              value: {{ .Values.s3.bucket | quote }}
+            - name: S3_PREFIX
+              value: {{ .Values.s3.prefix | quote }}
+            - name: S3_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.s3.existingSecret }}
+                  key: {{ .Values.s3.accessKeyIdKey }}
+            - name: S3_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.s3.existingSecret }}
+                  key: {{ .Values.s3.secretAccessKeyKey }}
+            - name: APP_VERSIONS_URL
+              value: {{ .Values.appVersionsUrl | quote }}
+            - name: PLAN_DB_HOST
+              value: {{ required "planDatabase.host is required" .Values.planDatabase.host | quote }}
+            - name: PLAN_DB_PORT
+              value: {{ .Values.planDatabase.port | quote }}
+            - name: PLAN_DB_NAME
+              value: {{ .Values.planDatabase.database | quote }}
+            - name: PLAN_DB_SSLMODE
+              value: {{ .Values.planDatabase.sslMode | quote }}
+            - name: PLAN_DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "planDatabase.existingSecret is required" .Values.planDatabase.existingSecret }}
+                  key: username
+            - name: PLAN_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.planDatabase.existingSecret }}
+                  key: password
+            - name: DB_SSLMODE
+              value: {{ .Values.database.sslMode | quote }}
+            - name: LOCK_TIMEOUT
+              value: {{ .Values.database.lockTimeout | quote }}
+            - name: APPLY_TIMEOUT
+              value: {{ .Values.applyTimeout | quote }}
+            - name: OIDC_AUDIENCE
+              value: {{ .Values.auth.audience | quote }}
+            - name: ALLOWED_OWNERS
+              value: {{ required "auth.allowedOwners is required" .Values.auth.allowedOwners | join "," | quote }}
+            - name: ALLOWED_REFS
+              value: {{ .Values.auth.allowedRefs | join "," | quote }}
+            - name: ADMIN_REPOSITORIES
+              value: {{ .Values.auth.adminRepositories | join "," | quote }}
+            - name: ADMIN_SERVICE_ACCOUNTS
+              value: {{ .Values.auth.adminServiceAccounts | join "," | quote }}
+            - name: OTEL_ENABLED
+              value: {{ .Values.otel.enabled | quote }}
+            - name: OTEL_SERVICE_NAME
+              value: {{ .Values.otel.serviceName | quote }}
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: {{ .Values.otel.endpoint | quote }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.service.port }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+          volumeMounts:
+            # Bundles are unpacked and planned here.
+            - name: tmp
+              mountPath: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

@@ -1,0 +1,128 @@
+# Reusable workflow: plan a pull request's database schema against the live
+# database with schema-controller, and post the plan on the pull request (one
+# comment, updated on every push). Nothing is applied: the deploy applies a
+# fresh plan after the merge. Authenticates with the caller's GitHub Actions
+# OIDC token, so the calling repository needs no secrets.
+#
+# Usage, in the app repository:
+#
+#   on:
+#     pull_request:
+#       paths: [db/**, blueprint.yaml]
+#   jobs:
+#     schema-plan:
+#       permissions:
+#         contents: read
+#         id-token: write
+#         pull-requests: write
+#       uses: nifty-bytes/schema-controller/.github/workflows/plan.yaml@master
+#
+# It runs on the repository's in-cluster runner, where the controller is reachable.
+# The check fails when the schema does not plan, not when the plan is destructive:
+# the comment warns, and the deploy refuses it unless allowDestructive is set.
+name: schema-plan
+
+on:
+  workflow_call:
+    inputs:
+      app:
+        description: App name. Defaults to the repository name.
+        type: string
+        default: ""
+      dir:
+        description: Folder with schema/main.sql (or schema.sql), pgschema.toml and timescale.sql.
+        type: string
+        default: db
+      blueprint:
+        description: Path of the blueprint; its `database:` section names the cluster.
+        type: string
+        default: blueprint.yaml
+      url:
+        description: schema-controller base URL.
+        type: string
+        default: http://schema-controller.schema-controller.svc:8080
+      audience:
+        description: OIDC audience the controller expects.
+        type: string
+        default: schema-controller
+      runs-on:
+        description: JSON runner labels.
+        type: string
+        default: '["self-hosted", "github-runner"]'
+
+permissions:
+  contents: read
+  id-token: write
+  pull-requests: write
+
+jobs:
+  plan:
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            ${{ inputs.dir }}
+            ${{ inputs.blueprint }}
+
+      - name: Plan against the live database
+        id: plan
+        env:
+          APP: ${{ inputs.app || github.event.repository.name }}
+          DIR: ${{ inputs.dir }}
+          BLUEPRINT: ${{ inputs.blueprint }}
+          URL: ${{ inputs.url }}
+          AUDIENCE: ${{ inputs.audience }}
+        run: |
+          set -euo pipefail
+          TOKEN=$(curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$AUDIENCE" | sed -E 's/.*"value":"([^"]+)".*/\1/')
+          echo "::add-mask::$TOKEN"
+
+          : > report.md
+          printf '{"blueprint":"%s","bundle":"%s"}' \
+            "$(base64 -w0 "$BLUEPRINT")" "$(tar -czf - -C "$DIR" . | base64 -w0)" > request.json
+
+          status=$(curl -sS -o report.md -w '%{http_code}' -X POST \
+            -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -H "Accept: text/plain" \
+            --data-binary @request.json "$URL/api/v1/schemas/$APP/plan") || status=000
+          echo "HTTP $status"
+          cat report.md; echo
+          { echo "<!-- schema-controller-plan -->"; cat report.md; } > comment.md
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: schema-plan
+          path: comment.md
+          retention-days: 7
+
+      - name: Fail when the schema does not plan
+        if: steps.plan.outputs.status != '200'
+        run: |
+          echo "::error::schema-controller could not plan the schema (HTTP ${{ steps.plan.outputs.status }})"
+          exit 1
+
+  # On a GitHub-hosted runner, which has gh; the in-cluster runner may not.
+  comment:
+    needs: plan
+    if: always() && github.event_name == 'pull_request' && needs.plan.result != 'skipped'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: schema-plan
+      - name: Comment on the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          id=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments?per_page=100" \
+            --jq '[.[] | select(.body | startswith("<!-- schema-controller-plan -->"))][0].id // empty')
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F body=@comment.md > /dev/null
+          else
+            gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR/comments" -F body=@comment.md > /dev/null
+          fi
