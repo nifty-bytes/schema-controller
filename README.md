@@ -59,6 +59,39 @@ database:
   # lockTimeout: 30s
 ```
 
+## Extra databases
+
+An app can run another app's image against a database of its own, for example
+an identity service that keeps its users apart from everyone else's. That
+database's schema belongs to the other app's repository, so the blueprint lists
+it under `databases:` and names where its schema comes from:
+
+```yaml
+database:
+  cluster: shop-postgres
+databases:
+  - name: auth                   # state and history as shop.auth
+    cluster: shop-auth-postgres  # CNPG Cluster in this app's namespace
+    schema:
+      app: authy                 # the app that publishes the schema
+      component: auth            # its tag: the tag the deploy gives this component
+      # tag: abc123              # or a fixed tag
+    # secret, allowDestructive and lockTimeout work as for database:
+```
+
+- The other app publishes its `db/` folder for each tag with the `publish.yaml`
+  workflow (`PUT /api/v1/bundles/{app}/{tag}`), normally right after it pushes
+  the image of that commit. Only the repository that owns that app may publish.
+- The deploy sends its components map with the request (`components`, the same
+  YAML as app-versions-controller's `components` input), so `component: auth`
+  resolves to the image tag that is about to roll out. The schema and the image
+  always match.
+- The main database runs first. An extra database runs only when the main one
+  succeeded, in blueprint order, and an apply stops at the first one that fails.
+  The response and the report list each database.
+- Lock one with its state name: `POST /api/v1/schemas/shop.auth/lock`.
+- The namespace's RoleBinding must also allow that cluster's `<cluster>-app` Secret.
+
 ## Roles
 
 The schema is applied as the database owner, `app` (CNPG's `<cluster>-app` Secret).
@@ -115,13 +148,15 @@ The controller connects to it as a superuser (`planDatabase.existingSecret`).
 | `POST /api/v1/schemas/{app}/plan` | GitHub OIDC | Plan only. |
 | `PUT /api/v1/schemas/{app}` | GitHub OIDC | Plan, check, apply, `timescale.sql`, record the tag. |
 | `GET /api/v1/schemas`, `GET /api/v1/schemas/{app}` | none | Last result and last successful apply per app. |
-| `POST /api/v1/schemas/{app}/lock`, `/unlock` | admin | Freeze applies for one app. Plans still work. |
+| `POST /api/v1/schemas/{app}/lock`, `/unlock` | admin | Freeze applies for one app (or `<app>.<database>`). Plans still work. |
+| `PUT /api/v1/bundles/{app}/{tag}` | GitHub OIDC | Publish an app's `db/` for one tag, for other apps' `databases:`. Body `{"bundle": "<base64 tar.gz>"}`. |
 
 The request body is JSON: `{"tag": "...", "blueprint": "<base64 blueprint.yaml>",
 "bundle": "<base64 tar.gz of db/>"}`. Instead of `blueprint`, `database` may carry
 the database section as an object. With `Accept: text/plain` the answer is a
 readable Markdown report. Otherwise it is JSON. A refused or failed result is HTTP
-422.
+422. `databases` (a list like the blueprint's) may replace the blueprint's
+`databases:`, and `components` carries the deploy's components map as base64 YAML.
 
 A GitHub token must come from an allowed owner. Its repository must own the app in
 app-versions-controller (`APP_VERSIONS_URL`). An app that is not registered yet is
@@ -130,7 +165,8 @@ listed repositories, or Kubernetes service accounts checked with TokenReview.
 
 Every plan and apply is kept in the bucket under
 `history/<app>/<time>-<tag>/` (`bundle.tar.gz`, `plan.json`, `plan.txt`,
-`result.json`). State is in `apps/<app>.json`.
+`result.json`). State is in `apps/<app>.json`. An extra database uses `<app>.<name>`
+in both. Published bundles are in `bundles/<app>/<tag>.tar.gz`.
 
 A request runs to the end even if the client disconnects, bounded by
 `APPLY_TIMEOUT`.

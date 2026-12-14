@@ -33,9 +33,9 @@ func (c *Schemas) List(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"apps": states})
 }
 
-// Get handles GET /api/v1/schemas/{app}.
+// Get handles GET /api/v1/schemas/{app}, also <app>.<database> for an extra database.
 func (c *Schemas) Get(w http.ResponseWriter, r *http.Request) {
-	app, ok := appName(w, r)
+	app, ok := stateName(w, r)
 	if !ok {
 		return
 	}
@@ -73,7 +73,7 @@ func (c *Schemas) run(w http.ResponseWriter, r *http.Request, apply bool) {
 		return
 	}
 	status := http.StatusOK
-	if res.Status == models.StatusFailed || res.Status == models.StatusRefused {
+	if res.Failed() {
 		status = http.StatusUnprocessableEntity
 	}
 	if wantsText(r) {
@@ -92,7 +92,7 @@ func (c *Schemas) Lock(w http.ResponseWriter, r *http.Request) { c.setLock(w, r,
 func (c *Schemas) Unlock(w http.ResponseWriter, r *http.Request) { c.setLock(w, r, false) }
 
 func (c *Schemas) setLock(w http.ResponseWriter, r *http.Request, locked bool) {
-	app, ok := appName(w, r)
+	app, ok := stateName(w, r)
 	if !ok {
 		return
 	}
@@ -107,6 +107,36 @@ func (c *Schemas) setLock(w http.ResponseWriter, r *http.Request, locked bool) {
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
+}
+
+// Publish handles PUT /api/v1/bundles/{app}/{tag}: an app's CI stores its db/
+// folder so another app's blueprint can apply it to its own database.
+func (c *Schemas) Publish(w http.ResponseWriter, r *http.Request) {
+	app, ok := appName(w, r)
+	if !ok {
+		return
+	}
+	var req models.BundleRequest
+	if !decode(w, r, &req, true) {
+		return
+	}
+	id, _ := middleware.IdentityFrom(r.Context())
+	info, err := c.Service.Publish(r.Context(), id, app, r.PathValue("tag"), req.Bundle)
+	if err != nil {
+		writeError(w, r, c.Log, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, info)
+}
+
+// stateName accepts an app, or <app>.<database> for one of its extra databases.
+func stateName(w http.ResponseWriter, r *http.Request) (string, bool) {
+	name := r.PathValue("app")
+	if !services.ValidStateName(name) {
+		writeJSON(w, http.StatusBadRequest, errorBody{Error: "name must be an app (a lower-case DNS label) or <app>.<database>"})
+		return "", false
+	}
+	return name, true
 }
 
 func appName(w http.ResponseWriter, r *http.Request) (string, bool) {

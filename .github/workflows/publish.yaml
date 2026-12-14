@@ -1,0 +1,79 @@
+# Reusable workflow: publish this repository's db/ folder to schema-controller
+# for one tag, so another app that runs this repository's image against its own
+# database can apply the matching schema (`databases:` in that app's blueprint).
+# Authenticates with the caller's GitHub Actions OIDC token; the repository must
+# own the app in app-versions-controller, as for an apply.
+#
+# Usage, in the publishing repository, after the image for the commit is pushed:
+#
+#   jobs:
+#     schema-publish:
+#       permissions:
+#         contents: read
+#         id-token: write
+#       uses: nifty-bytes/schema-controller/.github/workflows/publish.yaml@master
+#
+# The tag defaults to the commit SHA, which is also the image tag.
+name: schema-publish
+
+on:
+  workflow_call:
+    inputs:
+      app:
+        description: App name. Defaults to the repository name.
+        type: string
+        default: ""
+      tag:
+        description: Tag to publish the schema under. Defaults to the commit SHA.
+        type: string
+        default: ""
+      dir:
+        description: Folder with schema/main.sql (or schema.sql), pgschema.toml and timescale.sql.
+        type: string
+        default: db
+      url:
+        description: schema-controller base URL.
+        type: string
+        default: http://schema-controller.schema-controller.svc:8080
+      audience:
+        description: OIDC audience the controller expects.
+        type: string
+        default: schema-controller
+      runs-on:
+        description: JSON runner labels.
+        type: string
+        default: '["self-hosted", "github-runner"]'
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: ${{ inputs.dir }}
+
+      - name: Publish the schema
+        env:
+          APP: ${{ inputs.app || github.event.repository.name }}
+          TAG: ${{ inputs.tag || github.sha }}
+          DIR: ${{ inputs.dir }}
+          URL: ${{ inputs.url }}
+          AUDIENCE: ${{ inputs.audience }}
+        run: |
+          set -euo pipefail
+          TOKEN=$(curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$AUDIENCE" | sed -E 's/.*"value":"([^"]+)".*/\1/')
+          echo "::add-mask::$TOKEN"
+          printf '{"bundle":"%s"}' "$(tar -czf - -C "$DIR" . | base64 -w0)" > request.json
+          status=$(curl -sS -o answer.json -w '%{http_code}' -X PUT \
+            -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+            --data-binary @request.json "$URL/api/v1/bundles/$APP/$TAG") || status=000
+          cat answer.json; echo
+          if [ "$status" != 200 ]; then
+            echo "::error::schema-controller did not take the schema of $APP @ $TAG (HTTP $status)"
+            exit 1
+          fi

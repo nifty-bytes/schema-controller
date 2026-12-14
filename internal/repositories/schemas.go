@@ -20,7 +20,9 @@ type ObjectStore interface {
 }
 
 // Schemas stores apps/<app>.json (state) and history/<app>/<time>-<tag>/ (one
-// folder per plan or apply: bundle.tar.gz, plan.json, plan.txt, result.json).
+// folder per plan or apply: bundle.tar.gz, plan.json, plan.txt, result.json),
+// and bundles/<app>/<tag>.tar.gz (schemas apps publish for other apps' databases).
+// An extra database's state and history use <app>.<name> in place of <app>.
 type Schemas struct {
 	store  ObjectStore
 	prefix string
@@ -91,4 +93,25 @@ func (r *Schemas) HistoryDir(app, stamp, tag string) string {
 // PutHistory writes one file into a history folder.
 func (r *Schemas) PutHistory(ctx context.Context, dir, name string, body []byte, contentType string) error {
 	return r.store.Put(ctx, dir+name, body, contentType)
+}
+
+func (r *Schemas) bundleKey(app, tag string) string {
+	return r.prefix + "bundles/" + app + "/" + tag + ".tar.gz"
+}
+
+// PutBundle stores a schema bundle an app published for one tag.
+func (r *Schemas) PutBundle(ctx context.Context, app, tag string, body []byte) error {
+	return r.store.Put(ctx, r.bundleKey(app, tag), body, "application/gzip")
+}
+
+// Bundle loads a published schema bundle; ok is false when there is none.
+func (r *Schemas) Bundle(ctx context.Context, app, tag string) (body []byte, ok bool, err error) {
+	b, err := r.store.Get(ctx, r.bundleKey(app, tag))
+	if errors.Is(err, s3.ErrNotFound) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return b, true, nil
 }

@@ -45,6 +45,12 @@ on:
         description: OIDC audience the controller expects.
         type: string
         default: schema-controller
+      components:
+        description: >-
+          The deploy's components map as YAML (`{web: {}, auth: {tag: abc}}`). Gives the
+          tag of a `databases:` entry whose schema names a component.
+        type: string
+        default: ""
       runs-on:
         description: JSON runner labels.
         type: string
@@ -73,6 +79,7 @@ jobs:
           BLUEPRINT: ${{ inputs.blueprint }}
           URL: ${{ inputs.url }}
           AUDIENCE: ${{ inputs.audience }}
+          COMPONENTS: ${{ inputs.components }}
         run: |
           set -euo pipefail
           TOKEN=$(curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
@@ -80,8 +87,9 @@ jobs:
           echo "::add-mask::$TOKEN"
 
           : > report.md
-          printf '{"blueprint":"%s","bundle":"%s"}' \
-            "$(base64 -w0 "$BLUEPRINT")" "$(tar -czf - -C "$DIR" . | base64 -w0)" > request.json
+          printf '{"blueprint":"%s","bundle":"%s","components":"%s"}' \
+            "$(base64 -w0 "$BLUEPRINT")" "$(tar -czf - -C "$DIR" . | base64 -w0)" \
+            "$(printf '%s' "$COMPONENTS" | base64 -w0)" > request.json
 
           status=$(curl -sS -o report.md -w '%{http_code}' -X POST \
             -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -H "Accept: text/plain" \
