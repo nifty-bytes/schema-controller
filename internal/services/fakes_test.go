@@ -89,6 +89,20 @@ func (m *memStore) PutHistory(_ context.Context, dir, name string, body []byte, 
 	return nil
 }
 
+func (m *memStore) PutBundle(_ context.Context, app, tag string, body []byte) error {
+	m.mu.Lock()
+	m.files["bundles/"+app+"/"+tag+".tar.gz"] = body
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *memStore) Bundle(_ context.Context, app, tag string) ([]byte, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	b, ok := m.files["bundles/"+app+"/"+tag+".tar.gz"]
+	return b, ok, nil
+}
+
 func (m *memStore) has(suffix string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()

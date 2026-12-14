@@ -54,8 +54,10 @@ type OwnerLookup interface {
 	Owner(ctx context.Context, app string) (string, error)
 }
 
-// Store persists state and history.
+// Store persists state, history and published bundles.
 type Store interface {
+	PutBundle(ctx context.Context, app, tag string, body []byte) error
+	Bundle(ctx context.Context, app, tag string) ([]byte, bool, error)
 	State(ctx context.Context, app string) (*models.State, error)
 	SaveState(ctx context.Context, s *models.State) error
 	List(ctx context.Context) ([]*models.State, error)
@@ -111,6 +113,13 @@ var (
 
 // ValidAppName reports whether name is a DNS label (the app's namespace).
 func ValidAppName(name string) bool { return dnsLabel.MatchString(name) }
+
+// ValidStateName reports whether name is an app, or <app>.<name> for one of
+// its extra databases: what the state, history and lock endpoints take.
+func ValidStateName(name string) bool {
+	app, db, extra := strings.Cut(name, ".")
+	return dnsLabel.MatchString(app) && (!extra || dnsLabel.MatchString(db))
+}
 
 // Get returns an app's state.
 func (s *Schemas) Get(ctx context.Context, app string) (*models.State, error) {
@@ -178,6 +187,9 @@ func (s *Schemas) run(ctx context.Context, id models.Identity, app string, req m
 		status := "error"
 		if res != nil {
 			status = res.Status
+			if res.Failed() {
+				status = models.StatusFailed
+			}
 			span.SetAttributes(attribute.String("schema.status", status))
 		}
 		if err != nil {
@@ -188,15 +200,20 @@ func (s *Schemas) run(ctx context.Context, id models.Identity, app string, req m
 		metrics.Get().Run(ctx, op, app, status, s.now().Sub(start).Seconds())
 	}()
 
-	if req.Database.Cluster == "" && len(req.Blueprint) > 0 {
-		db, ok, err := databaseFromBlueprint(req.Blueprint)
+	if len(req.Blueprint) > 0 {
+		bp, err := readBlueprint(req.Blueprint)
 		if err != nil {
 			return nil, &ValidationError{Problems: []string{err.Error()}}
 		}
-		if !ok {
-			return nil, &ValidationError{Problems: []string{"blueprint.yaml has no database: section"}}
+		if req.Database.Cluster == "" {
+			if bp.Database == nil {
+				return nil, &ValidationError{Problems: []string{"blueprint.yaml has no database: section"}}
+			}
+			req.Database = *bp.Database
 		}
-		req.Database = db
+		if len(req.Databases) == 0 {
+			req.Databases = bp.Databases
+		}
 	}
 	if err := s.validate(app, req, apply); err != nil {
 		return nil, err
@@ -204,25 +221,126 @@ func (s *Schemas) run(ctx context.Context, id models.Identity, app string, req m
 	if err := s.authorize(ctx, id, app); err != nil {
 		return nil, err
 	}
+	extras, err := s.extras(ctx, app, req, apply)
+	if err != nil {
+		return nil, err
+	}
+
+	res, err = s.runOne(ctx, id, job{state: app, ns: app, tag: req.Tag, db: req.Database, bundle: req.Bundle}, apply)
+	if err != nil {
+		return nil, err
+	}
+	// An extra database runs only once the main one is in place: a deploy that
+	// stops halfway is retried as a whole, and the main schema goes first.
+	if res.Failed() {
+		return res, nil
+	}
+	for _, j := range extras {
+		r, err := s.runOne(ctx, id, j, apply)
+		if err != nil {
+			r = &models.Result{App: app, Database: j.db.Name, Tag: j.tag, Status: models.StatusFailed, Error: err.Error(), At: s.now().UTC(), By: id.String()}
+		}
+		res.Databases = append(res.Databases, r)
+		if r.Failed() && apply {
+			break
+		}
+	}
+	return res, nil
+}
+
+// job is one database to plan or apply: the main one or an extra.
+type job struct {
+	state  string // state and history name: <app> or <app>.<name>
+	ns     string // namespace of the database's Secret: always the app's
+	tag    string // recorded in pgschema_meta.applied
+	db     models.Database
+	bundle []byte
+}
+
+// extras resolves the `databases:` entries: their tag and their published bundle.
+func (s *Schemas) extras(ctx context.Context, app string, req models.Request, apply bool) ([]job, error) {
+	if len(req.Databases) == 0 {
+		return nil, nil
+	}
+	tags := map[string]string{}
+	if len(req.Components) > 0 {
+		var err error
+		if tags, err = componentTags(req.Components); err != nil {
+			return nil, &ValidationError{Problems: []string{err.Error()}}
+		}
+	}
+	var p []string
+	var jobs []job
+	seen := map[string]bool{}
+	for i, d := range req.Databases {
+		where := fmt.Sprintf("databases[%d]", i)
+		if !dnsLabel.MatchString(d.Name) {
+			p = append(p, where+".name must be a lower-case DNS label")
+			continue
+		}
+		where = "databases." + d.Name
+		if seen[d.Name] {
+			p = append(p, where+": the name is used twice")
+			continue
+		}
+		seen[d.Name] = true
+		p = append(p, checkDatabase(where, d)...)
+		if d.Schema == nil || !dnsLabel.MatchString(d.Schema.App) {
+			p = append(p, where+".schema.app must name the app that publishes this schema")
+			continue
+		}
+		tag := d.Schema.Tag
+		if tag == "" && d.Schema.Component != "" {
+			tag = tags[d.Schema.Component]
+		}
+		if tag == "" {
+			if d.Schema.Component != "" {
+				p = append(p, fmt.Sprintf("%s: the deploy gives component %q no tag; send components with its tag, or set schema.tag", where, d.Schema.Component))
+			} else {
+				p = append(p, where+".schema needs a tag or a component")
+			}
+			continue
+		}
+		if !tagRe.MatchString(tag) {
+			p = append(p, where+": tag may only contain letters, digits, '.', '_' and '-' (at most 128)")
+			continue
+		}
+		b, ok, err := s.store.Bundle(ctx, d.Schema.App, tag)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+		}
+		if !ok {
+			p = append(p, fmt.Sprintf("%s: %s has not published a schema for tag %s (its CI does that with PUT /api/v1/bundles/%s/%s)", where, d.Schema.App, tag, d.Schema.App, tag))
+			continue
+		}
+		jobs = append(jobs, job{state: app + "." + d.Name, ns: app, tag: tag, db: d, bundle: b})
+	}
+	if len(p) > 0 {
+		return nil, &ValidationError{Problems: p}
+	}
+	return jobs, nil
+}
+
+func (s *Schemas) runOne(ctx context.Context, id models.Identity, j job, apply bool) (*models.Result, error) {
 	if apply {
-		mu := s.appLock(app)
+		mu := s.appLock(j.state)
 		mu.Lock()
 		defer mu.Unlock()
-		st, err := s.store.State(ctx, app)
+		st, err := s.store.State(ctx, j.state)
 		if err != nil {
 			return nil, err
 		}
 		if st.Locked {
-			return nil, fmt.Errorf("%w by %s: %s", ErrLocked, st.LockedBy, st.LockReason)
+			return nil, fmt.Errorf("%w (%s) by %s: %s", ErrLocked, j.state, st.LockedBy, st.LockReason)
 		}
 	}
 
-	dir, err := os.MkdirTemp("", "schema-"+app+"-")
+	dir, err := os.MkdirTemp("", "schema-"+j.state+"-")
 	if err != nil {
 		return nil, err
 	}
 	defer os.RemoveAll(dir)
-	b, err := bundle.Extract(req.Bundle, dir, s.cfg.MaxExtractedBytes)
+	b, err := bundle.Extract(j.bundle, dir, s.cfg.MaxExtractedBytes)
 	if err != nil {
 		var be *bundle.Error
 		if errors.As(err, &be) {
@@ -231,13 +349,13 @@ func (s *Schemas) run(ctx context.Context, id models.Identity, app string, req m
 		return nil, err
 	}
 
-	target, err := s.target(ctx, app, req.Database)
+	target, err := s.target(ctx, j.ns, j.db)
 	if err != nil {
 		return nil, err
 	}
 
-	res = &models.Result{App: app, Tag: req.Tag, At: s.now().UTC(), By: id.String(), Revision: id.SHA}
-	lockTimeout := req.Database.LockTimeout
+	res := &models.Result{App: j.ns, Database: j.db.Name, Tag: j.tag, At: s.now().UTC(), By: id.String(), Revision: id.SHA}
+	lockTimeout := j.db.LockTimeout
 	if lockTimeout == "" {
 		lockTimeout = s.cfg.DefaultLockTimeout
 	}
@@ -245,21 +363,25 @@ func (s *Schemas) run(ctx context.Context, id models.Identity, app string, req m
 	plan, err := s.plan(ctx, b, target)
 	if err != nil {
 		s.fail(res, "plan", err)
-		return s.finish(ctx, app, req, res, plan, apply, nil), nil
+		return s.finish(ctx, j, res, plan, apply, nil), nil
 	}
 	res.Plan = &models.Plan{Human: plan.Human, SQL: plan.SQL, Steps: len(plan.Steps), Destructive: plan.Destructive()}
 
 	if !apply {
 		res.Status = models.StatusPlanned
-		return s.finish(ctx, app, req, res, plan, apply, nil), nil
+		return s.finish(ctx, j, res, plan, apply, nil), nil
 	}
 
-	if len(res.Plan.Destructive) > 0 && !req.Database.AllowDestructive {
+	if len(res.Plan.Destructive) > 0 && !j.db.AllowDestructive {
 		res.Status = models.StatusRefused
+		key := "database.allowDestructive"
+		if j.db.Name != "" {
+			key = "allowDestructive on databases." + j.db.Name
+		}
 		res.Error = "the plan drops objects or revokes privileges. Nothing was applied. " +
 			"Restore them in the schema files, list them under [ignore] in db/pgschema.toml, " +
-			"or set database.allowDestructive: true in blueprint.yaml for one deploy."
-		return s.finish(ctx, app, req, res, plan, apply, nil), nil
+			"or set " + key + ": true in blueprint.yaml for one deploy."
+		return s.finish(ctx, j, res, plan, apply, nil), nil
 	}
 
 	res.Status = models.StatusUnchanged
@@ -269,9 +391,9 @@ func (s *Schemas) run(ctx context.Context, id models.Identity, app string, req m
 		aspan.End()
 		if err != nil {
 			s.fail(res, "apply", err)
-			return s.finish(ctx, app, req, res, plan, apply, nil), nil
+			return s.finish(ctx, j, res, plan, apply, nil), nil
 		}
-		s.log.DebugContext(ctx, "pgschema apply output", "app", app, "tag", req.Tag, "output", out)
+		s.log.DebugContext(ctx, "pgschema apply output", "app", j.state, "tag", j.tag, "output", out)
 		res.Status = models.StatusApplied
 	}
 
@@ -285,16 +407,58 @@ func (s *Schemas) run(ctx context.Context, id models.Identity, app string, req m
 		tspan.End()
 		if err != nil {
 			s.fail(res, "timescale.sql", err)
-			return s.finish(ctx, app, req, res, plan, apply, nil), nil
+			return s.finish(ctx, j, res, plan, apply, nil), nil
 		}
 		res.Timescale = true
 	}
 
-	if err := s.db.Record(ctx, target, req.Tag); err != nil {
+	if err := s.db.Record(ctx, target, j.tag); err != nil {
 		s.fail(res, "record tag", err)
-		return s.finish(ctx, app, req, res, plan, apply, nil), nil
+		return s.finish(ctx, j, res, plan, apply, nil), nil
 	}
-	return s.finish(ctx, app, req, res, plan, apply, steps(plan)), nil
+	return s.finish(ctx, j, res, plan, apply, steps(plan)), nil
+}
+
+// Publish stores an app's schema bundle for one tag, so another app's blueprint
+// can apply it to its own database (`databases:` with schema.app). The caller
+// must own the app, as for an apply.
+func (s *Schemas) Publish(ctx context.Context, id models.Identity, app, tag string, body []byte) (*models.BundleInfo, error) {
+	var p []string
+	if !ValidAppName(app) {
+		p = append(p, "app name must be a lower-case DNS label")
+	}
+	if !tagRe.MatchString(tag) {
+		p = append(p, "tag may only contain letters, digits, '.', '_' and '-' (at most 128)")
+	}
+	if len(body) == 0 {
+		p = append(p, "bundle (the db/ folder as a gzipped tar) is required")
+	} else if int64(len(body)) > s.cfg.MaxBundleBytes {
+		p = append(p, fmt.Sprintf("bundle is larger than %d bytes", s.cfg.MaxBundleBytes))
+	}
+	if len(p) > 0 {
+		return nil, &ValidationError{Problems: p}
+	}
+	if err := s.authorize(ctx, id, app); err != nil {
+		return nil, err
+	}
+	dir, err := os.MkdirTemp("", "bundle-"+app+"-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(dir)
+	b, err := bundle.Extract(body, dir, s.cfg.MaxExtractedBytes)
+	if err != nil {
+		var be *bundle.Error
+		if errors.As(err, &be) {
+			return nil, &ValidationError{Problems: be.Problems}
+		}
+		return nil, err
+	}
+	if err := s.store.PutBundle(ctx, app, tag, body); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	s.log.InfoContext(ctx, "schema bundle published", "app", app, "tag", tag, "files", b.Files, "by", id.String())
+	return &models.BundleInfo{App: app, Tag: tag, Files: b.Files, Bytes: len(body), At: s.now().UTC(), By: id.String()}, nil
 }
 
 func (s *Schemas) validate(app string, req models.Request, apply bool) error {
@@ -309,14 +473,8 @@ func (s *Schemas) validate(app string, req models.Request, apply bool) error {
 	}
 	if !dnsLabel.MatchString(req.Database.Cluster) {
 		p = append(p, "database.cluster must name the app's CNPG Cluster (set database: {cluster: ...} in blueprint.yaml)")
-	}
-	if req.Database.Secret != "" && !dnsName.MatchString(req.Database.Secret) {
-		p = append(p, "database.secret must be a Secret name")
-	}
-	if req.Database.LockTimeout != "" {
-		if _, err := time.ParseDuration(req.Database.LockTimeout); err != nil {
-			p = append(p, "database.lockTimeout must be a duration such as 30s")
-		}
+	} else {
+		p = append(p, checkDatabase("database", req.Database)...)
 	}
 	if len(req.Bundle) == 0 {
 		p = append(p, "bundle (the db/ folder as a gzipped tar) is required")
@@ -327,6 +485,23 @@ func (s *Schemas) validate(app string, req models.Request, apply bool) error {
 		return &ValidationError{Problems: p}
 	}
 	return nil
+}
+
+// checkDatabase checks the fields a main and an extra database share.
+func checkDatabase(where string, d models.Database) []string {
+	var p []string
+	if !dnsLabel.MatchString(d.Cluster) {
+		p = append(p, where+".cluster must name a CNPG Cluster in the app's namespace")
+	}
+	if d.Secret != "" && !dnsName.MatchString(d.Secret) {
+		p = append(p, where+".secret must be a Secret name")
+	}
+	if d.LockTimeout != "" {
+		if _, err := time.ParseDuration(d.LockTimeout); err != nil {
+			p = append(p, where+".lockTimeout must be a duration such as 30s")
+		}
+	}
+	return p
 }
 
 // authorize lets admins through, and a GitHub workflow when its repository owns
@@ -424,19 +599,20 @@ func (s *Schemas) fail(res *models.Result, step string, err error) {
 }
 
 // finish stores history (always) and state (applies only), and logs the result.
-func (s *Schemas) finish(ctx context.Context, app string, req models.Request, res *models.Result, plan *pgschema.Plan, apply bool, applied map[string]int) *models.Result {
+func (s *Schemas) finish(ctx context.Context, j job, res *models.Result, plan *pgschema.Plan, apply bool, applied map[string]int) *models.Result {
+	app := j.state
 	stamp := res.At.Format("20060102T150405Z")
 	if !apply {
 		stamp += "-plan"
 	}
-	dir := s.store.HistoryDir(app, stamp, req.Tag)
+	dir := s.store.HistoryDir(app, stamp, j.tag)
 	res.History = dir
 	put := func(name string, body []byte, ct string) {
 		if err := s.store.PutHistory(ctx, dir, name, body, ct); err != nil {
 			s.log.WarnContext(ctx, "history not saved", "app", app, "file", name, "err", err)
 		}
 	}
-	put("bundle.tar.gz", req.Bundle, "application/gzip")
+	put("bundle.tar.gz", j.bundle, "application/gzip")
 	if plan != nil {
 		if raw, err := os.ReadFile(plan.Path); err == nil {
 			put("plan.json", raw, "application/json")
@@ -471,7 +647,7 @@ func (s *Schemas) finish(ctx context.Context, app string, req models.Request, re
 		steps = res.Plan.Steps
 	}
 	s.log.Log(ctx, level, "schema "+map[bool]string{true: "apply", false: "plan"}[apply],
-		"app", app, "tag", req.Tag, "status", res.Status, "steps", steps, "by", res.By, "error", res.Error)
+		"app", app, "tag", j.tag, "status", res.Status, "steps", steps, "by", res.By, "error", res.Error)
 	return res
 }
 

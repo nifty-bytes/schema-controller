@@ -23,6 +23,7 @@ func Routes(schemas *controllers.Schemas, health *controllers.Health, auth *midd
 	mux.HandleFunc("POST /api/v1/schemas/{app}/plan", auth.Require(schemas.Plan))
 	mux.HandleFunc("POST /api/v1/schemas/{app}/lock", auth.Require(schemas.Lock))
 	mux.HandleFunc("POST /api/v1/schemas/{app}/unlock", auth.Require(schemas.Unlock))
+	mux.HandleFunc("PUT /api/v1/bundles/{app}/{tag}", auth.Require(schemas.Publish))
 
 	return middleware.Observe(mux, log)
 }
