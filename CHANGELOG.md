@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.0](https://github.com/nifty-bytes/schema-controller/compare/schema-controller-v0.1.0...schema-controller-v0.2.0) (2026-12-14)
+
+
+### Features
+
+* extra databases per blueprint, with published schemas ([087f1d6](https://github.com/nifty-bytes/schema-controller/commit/087f1d6af4b7d0e72b8f3bd413d9abf5fba49491))
+* extra databases per blueprint, with schemas other apps publish ([99384c4](https://github.com/nifty-bytes/schema-controller/commit/99384c465172fadabc28262a1d16806271e60290))
+
 ## 0.1.0 (2026-12-11)
 
 
