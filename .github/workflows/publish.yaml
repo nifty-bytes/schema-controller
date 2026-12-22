@@ -52,7 +52,7 @@ jobs:
   publish:
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           sparse-checkout: ${{ inputs.dir }}
 
