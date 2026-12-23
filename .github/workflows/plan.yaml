@@ -100,37 +100,30 @@ jobs:
           cat report.md >> "$GITHUB_STEP_SUMMARY"
           echo "status=$status" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/upload-artifact@v7
-        with:
-          name: schema-plan
-          path: comment.md
-          retention-days: 7
+      # curl and jq: the in-cluster runner has no gh.
+      - name: Comment on the pull request
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          api() {
+            curl -sSf -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              "$@"
+          }
+          issues="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/issues"
+          id=$(api "$issues/$PR/comments?per_page=100" \
+            | jq -r '[.[] | select(.body | startswith("<!-- schema-controller-plan -->"))][0].id // empty')
+          jq -Rs '{body: .}' comment.md > comment.json
+          if [ -n "$id" ]; then
+            api -X PATCH --data-binary @comment.json "$issues/comments/$id" > /dev/null
+          else
+            api -X POST --data-binary @comment.json "$issues/$PR/comments" > /dev/null
+          fi
 
       - name: Fail when the schema does not plan
         if: steps.plan.outputs.status != '200'
         run: |
           echo "::error::schema-controller could not plan the schema (HTTP ${{ steps.plan.outputs.status }})"
           exit 1
-
-  # On a GitHub-hosted runner, which has gh; the in-cluster runner may not.
-  comment:
-    needs: plan
-    if: always() && github.event_name == 'pull_request' && needs.plan.result != 'skipped'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          name: schema-plan
-      - name: Comment on the pull request
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number }}
-        run: |
-          set -euo pipefail
-          id=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments?per_page=100" \
-            --jq '[.[] | select(.body | startswith("<!-- schema-controller-plan -->"))][0].id // empty')
-          if [ -n "$id" ]; then
-            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F body=@comment.md > /dev/null
-          else
-            gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR/comments" -F body=@comment.md > /dev/null
-          fi
